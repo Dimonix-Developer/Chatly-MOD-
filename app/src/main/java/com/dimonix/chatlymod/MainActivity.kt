@@ -3,20 +3,26 @@ package com.dimonix.chatlymod
 import android.content.Intent
 import android.net.Uri
 import android.os.Bundle
+import android.webkit.CookieManager
 import android.webkit.WebChromeClient
+import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.pager.VerticalPager
+import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
+import kotlinx.coroutines.launch
 import org.json.JSONArray
 
 class MainActivity : ComponentActivity() {
@@ -35,36 +41,16 @@ private fun ChatlyModScreen() {
     var urlInput by remember { mutableStateOf("") }
     var search by remember { mutableStateOf("") }
     var status by remember { mutableStateOf("Добавь публичную ссылку на TikTok-видео.") }
-    var selectedVideo by remember { mutableStateOf<String?>(null) }
+    var feedMode by remember { mutableStateOf(false) }
     var tab by remember { mutableIntStateOf(0) }
 
-    val videos = remember {
-        mutableStateListOf<String>().apply {
-            val saved = try { JSONArray(prefs.getString("videos", "[]") ?: "[]") } catch (_: Exception) { JSONArray() }
-            for (i in 0 until saved.length()) {
-                val item = saved.optString(i)
-                if (item.isNotBlank() && !contains(item)) add(item)
-            }
-        }
+    fun loadSaved(key: String): List<String> {
+        val array = try { JSONArray(prefs.getString(key, "[]") ?: "[]") } catch (_: Exception) { JSONArray() }
+        return (0 until array.length()).map { array.optString(it) }.filter { it.isNotBlank() }.distinct()
     }
-    val favorites = remember {
-        mutableStateListOf<String>().apply {
-            val saved = try { JSONArray(prefs.getString("favorites", "[]") ?: "[]") } catch (_: Exception) { JSONArray() }
-            for (i in 0 until saved.length()) {
-                val item = saved.optString(i)
-                if (item.isNotBlank() && !contains(item)) add(item)
-            }
-        }
-    }
-    val history = remember {
-        mutableStateListOf<String>().apply {
-            val saved = try { JSONArray(prefs.getString("history", "[]") ?: "[]") } catch (_: Exception) { JSONArray() }
-            for (i in 0 until saved.length()) {
-                val item = saved.optString(i)
-                if (item.isNotBlank() && !contains(item)) add(item)
-            }
-        }
-    }
+    val videos = remember { mutableStateListOf<String>().apply { addAll(loadSaved("videos")) } }
+    val favorites = remember { mutableStateListOf<String>().apply { addAll(loadSaved("favorites")) } }
+    val history = remember { mutableStateListOf<String>().apply { addAll(loadSaved("history")) } }
 
     fun persist(key: String, items: List<String>) {
         val array = JSONArray()
@@ -73,70 +59,116 @@ private fun ChatlyModScreen() {
     }
     fun extractVideoId(raw: String): String? {
         val value = raw.trim()
-        if (!value.startsWith("https://www.tiktok.com/") &&
-            !value.startsWith("https://m.tiktok.com/") &&
-            !value.startsWith("https://vm.tiktok.com/") &&
-            !value.startsWith("https://vt.tiktok.com/")) return null
-        return Regex("/video/(\\d+)").find(value)?.groupValues?.getOrNull(1)
+        val uri = try { Uri.parse(value) } catch (_: Exception) { return null }
+        val host = uri.host?.lowercase() ?: return null
+        if (uri.scheme != "https" || !(host == "tiktok.com" || host.endsWith(".tiktok.com"))) return null
+        return Regex("/video/(\\d+)").find(uri.path.orEmpty())?.groupValues?.getOrNull(1)
     }
-    fun openVideo(url: String) {
-        val id = extractVideoId(url)
-        if (id == null) {
-            status = "Для просмотра внутри приложения нужна полная ссылка вида tiktok.com/@.../video/ID."
-            return
+    fun addVideo(raw: String): String? {
+        val id = extractVideoId(raw) ?: return null
+        val canonical = "https://www.tiktok.com/video/$id"
+        if (!videos.contains(canonical)) {
+            videos.add(0, canonical)
+            persist("videos", videos)
         }
-        selectedVideo = id
+        status = "Ролик добавлен в твою ленту."
+        return canonical
+    }
+    fun recordView(url: String) {
         history.remove(url)
         history.add(0, url)
-        while (history.size > 50) history.removeAt(history.lastIndex)
+        while (history.size > 100) history.removeAt(history.lastIndex)
         persist("history", history)
     }
 
     MaterialTheme(colorScheme = darkColorScheme()) {
-        Scaffold(topBar = {
-            TopAppBar(
-                title = { Text(if (selectedVideo == null) appName else "TikTok • просмотр") },
-                navigationIcon = {
-                    if (selectedVideo != null) {
-                        TextButton(onClick = { selectedVideo = null }) { Text("Назад") }
-                    }
-                },
-                actions = {
-                    if (selectedVideo != null) {
-                        TextButton(onClick = {
-                            val canonical = "https://www.tiktok.com/video/$selectedVideo"
-                            if (!favorites.contains(canonical)) {
-                                favorites.add(0, canonical)
-                                persist("favorites", favorites)
-                            }
-                            status = "Добавлено в избранное."
-                        }) { Text("☆ В избранное") }
-                    }
-                }
-            )
-        }) { padding ->
-            if (selectedVideo != null) {
-                AndroidView(
-                    modifier = Modifier.fillMaxSize().padding(padding),
-                    factory = { viewContext ->
-                        WebView(viewContext).apply {
-                            settings.javaScriptEnabled = true
-                            settings.domStorageEnabled = true
-                            settings.loadsImagesAutomatically = true
-                            webChromeClient = WebChromeClient()
-                            webViewClient = WebViewClient()
-                            loadUrl("https://www.tiktok.com/embed/v2/$selectedVideo")
+        Scaffold(
+            topBar = {
+                TopAppBar(
+                    title = { Text(if (feedMode) "Chatly • Видео" else appName) },
+                    navigationIcon = {
+                        if (feedMode) TextButton(onClick = { feedMode = false }) { Text("Назад") }
+                    },
+                    actions = {
+                        if (feedMode && videos.isNotEmpty()) {
+                            TextButton(onClick = {
+                                val current = videos.firstOrNull()
+                                if (current != null && !favorites.contains(current)) {
+                                    favorites.add(0, current)
+                                    persist("favorites", favorites)
+                                    status = "Добавлено в избранное."
+                                }
+                            }) { Text("☆ Сохранить") }
                         }
                     }
                 )
+            }
+        ) { padding ->
+            if (feedMode) {
+                val feed = videos.toList()
+                if (feed.isEmpty()) {
+                    Box(Modifier.fillMaxSize().padding(padding), contentAlignment = Alignment.Center) {
+                        Text("Лента пока пустая. Добавь публичные ссылки на видео.")
+                    }
+                } else {
+                    val pagerState = rememberPagerState(pageCount = { feed.size })
+                    val scope = rememberCoroutineScope()
+                    LaunchedEffect(pagerState.currentPage, feed) {
+                        feed.getOrNull(pagerState.currentPage)?.let { recordView(it) }
+                    }
+                    Column(Modifier.fillMaxSize().padding(padding)) {
+                        Text(
+                            "Свайпай вверх или вниз • ${pagerState.currentPage + 1} / ${feed.size}",
+                            modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 6.dp),
+                            style = MaterialTheme.typography.labelMedium
+                        )
+                        VerticalPager(
+                            state = pagerState,
+                            modifier = Modifier.fillMaxSize()
+                        ) { page ->
+                            val video = feed[page]
+                            val id = extractVideoId(video)
+                            Box(Modifier.fillMaxSize()) {
+                                if (id != null) {
+                                    TikTokEmbed(videoId = id, modifier = Modifier.fillMaxSize())
+                                } else {
+                                    Text("Не удалось распознать ролик.", modifier = Modifier.align(Alignment.Center))
+                                }
+                                Column(
+                                    Modifier.align(Alignment.BottomEnd).padding(14.dp),
+                                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                                    horizontalAlignment = Alignment.End
+                                ) {
+                                    FilledTonalButton(onClick = {
+                                        if (!favorites.contains(video)) {
+                                            favorites.add(0, video)
+                                            persist("favorites", favorites)
+                                            status = "Добавлено в избранное."
+                                        }
+                                    }) { Text(if (favorites.contains(video)) "♥ В избранном" else "♡ В избранное") }
+                                    FilledTonalButton(onClick = {
+                                        context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(video)))
+                                    }) { Text("Открыть в TikTok") }
+                                    FilledTonalButton(onClick = {
+                                        scope.launch {
+                                            if (pagerState.currentPage < feed.lastIndex) pagerState.animateScrollToPage(pagerState.currentPage + 1)
+                                        }
+                                    }) { Text("Следующее видео ↓") }
+                                }
+                            }
+                        }
+                    }
+                }
             } else {
                 Column(
                     Modifier.fillMaxSize().padding(padding).padding(horizontal = 16.dp, vertical = 10.dp),
                     verticalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
-                    Text("Настоящие публичные ролики TikTok", style = MaterialTheme.typography.titleLarge)
-                    Text("Ролики загружаются через официальный TikTok Embed. Доступность зависит от настроек автора и самого TikTok.", style = MaterialTheme.typography.bodySmall)
-
+                    Text("Настоящие публичные видео TikTok", style = MaterialTheme.typography.titleLarge)
+                    Text(
+                        "Публичные ролики открываются через официальный TikTok Embed. Доступность зависит от TikTok и настроек автора.",
+                        style = MaterialTheme.typography.bodySmall
+                    )
                     OutlinedTextField(
                         value = urlInput,
                         onValueChange = { urlInput = it },
@@ -145,30 +177,28 @@ private fun ChatlyModScreen() {
                         singleLine = true
                     )
                     Button(onClick = {
-                        val id = extractVideoId(urlInput)
-                        if (id == null) {
-                            status = "Ссылка не распознана. Открой «Поделиться» в TikTok и скопируй полную ссылку на ролик."
+                        val canonical = addVideo(urlInput)
+                        if (canonical == null) {
+                            status = "Не получилось распознать ссылку. Нужна полная ссылка вида tiktok.com/@автор/video/ID."
                         } else {
-                            val canonical = "https://www.tiktok.com/video/$id"
-                            if (!videos.contains(canonical)) {
-                                videos.add(0, canonical)
-                                persist("videos", videos)
-                            }
                             urlInput = ""
-                            status = "Ролик добавлен в ленту."
-                            openVideo(canonical)
+                            feedMode = true
                         }
-                    }, modifier = Modifier.fillMaxWidth()) { Text("Добавить и смотреть") }
+                    }, modifier = Modifier.fillMaxWidth()) { Text("Добавить видео") }
+                    Button(
+                        onClick = { feedMode = true },
+                        enabled = videos.isNotEmpty(),
+                        modifier = Modifier.fillMaxWidth()
+                    ) { Text("▶ Смотреть вертикальную ленту (${videos.size})") }
 
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        FilterChip(selected = tab == 0, onClick = { tab = 0 }, label = { Text("Лента") })
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        FilterChip(selected = tab == 0, onClick = { tab = 0 }, label = { Text("Мои видео") })
                         FilterChip(selected = tab == 1, onClick = { tab = 1 }, label = { Text("Избранное") })
                         FilterChip(selected = tab == 2, onClick = { tab = 2 }, label = { Text("История") })
                         FilterChip(selected = tab == 3, onClick = { tab = 3 }, label = { Text("Настройки") })
                     }
-
                     if (tab == 3) {
-                        Text("Название приложения внутри Chatly MOD", style = MaterialTheme.typography.titleMedium)
+                        Text("Название внутри Chatly MOD", style = MaterialTheme.typography.titleMedium)
                         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                             OutlinedButton(onClick = {
                                 appName = "Chatly MOD"
@@ -185,7 +215,7 @@ private fun ChatlyModScreen() {
                             if (launchIntent != null) context.startActivity(launchIntent)
                             else status = "Официальное приложение TikTok не найдено."
                         }, modifier = Modifier.fillMaxWidth()) { Text("Открыть оригинальный TikTok") }
-                        Text("Имя меняется только внутри Chatly MOD и не переименовывает официальное приложение.", style = MaterialTheme.typography.bodySmall)
+                        Text("Это приложение-компаньон: оно не изменяет APK оригинального TikTok.", style = MaterialTheme.typography.bodySmall)
                     } else {
                         val source = when (tab) {
                             1 -> favorites.toList()
@@ -196,20 +226,13 @@ private fun ChatlyModScreen() {
                             value = search,
                             onValueChange = { search = it },
                             modifier = Modifier.fillMaxWidth(),
-                            label = { Text("Поиск по ссылкам в списке") },
+                            label = { Text("Поиск по ссылкам") },
                             singleLine = true
                         )
                         val filtered = source.filter { it.contains(search.trim(), ignoreCase = true) }
-                        Text(
-                            when (tab) {
-                                1 -> "Избранное • ${favorites.size}"
-                                2 -> "История • ${history.size}"
-                                else -> "Лента • ${videos.size}"
-                            },
-                            style = MaterialTheme.typography.titleMedium
-                        )
+                        Text("Видео: ${filtered.size}", style = MaterialTheme.typography.titleMedium)
                         if (filtered.isEmpty()) {
-                            Text(if (source.isEmpty()) "Пока пусто. Добавь ссылку на публичный ролик." else "Ничего не найдено.")
+                            Text("Здесь пока пусто.")
                         } else {
                             LazyColumn(
                                 modifier = Modifier.weight(1f),
@@ -217,29 +240,27 @@ private fun ChatlyModScreen() {
                             ) {
                                 items(filtered, key = { it }) { video ->
                                     Card {
-                                        Column(Modifier.fillMaxWidth().padding(12.dp)) {
+                                        Column(Modifier.fillMaxWidth().padding(10.dp)) {
                                             Text(video, style = MaterialTheme.typography.bodySmall)
                                             Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                                                TextButton(onClick = { openVideo(video) }) { Text("Смотреть") }
+                                                TextButton(onClick = {
+                                                    if (!videos.contains(video)) {
+                                                        videos.add(0, video)
+                                                        persist("videos", videos)
+                                                    }
+                                                    feedMode = true
+                                                }) { Text("Смотреть в ленте") }
                                                 TextButton(onClick = {
                                                     context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(video)))
-                                                }) { Text("В TikTok") }
-                                                if (tab == 1) {
-                                                    TextButton(onClick = {
-                                                        favorites.remove(video)
-                                                        persist("favorites", favorites)
-                                                    }) { Text("Убрать") }
-                                                } else if (tab == 0) {
-                                                    TextButton(onClick = {
-                                                        if (!favorites.contains(video)) favorites.add(0, video)
-                                                        persist("favorites", favorites)
-                                                        status = "Добавлено в избранное."
-                                                    }) { Text("☆") }
-                                                    TextButton(onClick = {
-                                                        videos.remove(video)
-                                                        persist("videos", videos)
-                                                    }) { Text("Удалить") }
-                                                }
+                                                }) { Text("TikTok") }
+                                                if (tab == 1) TextButton(onClick = {
+                                                    favorites.remove(video)
+                                                    persist("favorites", favorites)
+                                                }) { Text("Убрать") }
+                                                if (tab == 0) TextButton(onClick = {
+                                                    videos.remove(video)
+                                                    persist("videos", videos)
+                                                }) { Text("Удалить") }
                                             }
                                         }
                                     }
@@ -252,4 +273,29 @@ private fun ChatlyModScreen() {
             }
         }
     }
+}
+
+@Composable
+private fun TikTokEmbed(videoId: String, modifier: Modifier = Modifier) {
+    AndroidView(
+        modifier = modifier,
+        factory = { viewContext ->
+            WebView(viewContext).apply {
+                settings.javaScriptEnabled = true
+                settings.domStorageEnabled = true
+                settings.loadsImagesAutomatically = true
+                settings.mediaPlaybackRequiresUserGesture = false
+                settings.mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
+                settings.userAgentString = settings.userAgentString
+                CookieManager.getInstance().setAcceptThirdPartyCookies(this, true)
+                webChromeClient = WebChromeClient()
+                webViewClient = WebViewClient()
+                loadUrl("https://www.tiktok.com/embed/v2/$videoId")
+            }
+        },
+        update = { view ->
+            val target = "https://www.tiktok.com/embed/v2/$videoId"
+            if (view.url != target) view.loadUrl(target)
+        }
+    )
 }
